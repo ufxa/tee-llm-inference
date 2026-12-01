@@ -1,0 +1,201 @@
+\documentclass[11pt,a4paper]{article}
+\input{estilo.tex}
+\begin{document}
+{\LARGE\bfseries TwinGuard: roteiro do experimento de TEE na Azure}\\[3pt]
+{\color{cinza} Versão 3 \;·\; 24/11/2026 \;·\; acompanha a especificação das VMs e o pacote de scripts}
+
+\begin{caixa}
+\textbf{Objetivo:} trocar as projeções de TEE do artigo por \textbf{medições reais}. Em VMs confidenciais da Azure (Intel TDX e AMD SEV-SNP; SGX opcional) e nas VMs comuns de mesma CPU, vamos medir:
+\begin{enumerate}
+  \item o overhead de inferência do LLM em CPU;
+  \item o custo da atestação;
+  \item o custo dos agentes do TwinGuard.
+\end{enumerate}
+\textbf{Resultado:} CSVs brutos e o artigo atualizado, com figuras e CIS recalculados a partir de valores medidos.\\[2pt]
+\textbf{Orçamento:} cerca de US\$ 34 (R\$ 196) nas 6 VMs principais, ou até US\$ 44 com margem. O SGX acrescenta cerca de US\$ 20.\\[2pt]
+\textbf{Prazo:} \DEF.
+\end{caixa}
+{\footnotesize\color{cinza}Documentos relacionados: \nolinkurl{TwinGuard-especificacao-VMs-Azure.pdf} (VMs), \nolinkurl{README.md} do pacote (comandos) e \nolinkurl{TwinGuard-custo-testes-TEE.pdf} (custos).}
+
+\section*{1. Decisões antes de começar}
+\small
+\begin{tabularx}{\linewidth}{@{}P{4.4cm}LP{2.2cm}@{}}
+\toprule
+\textbf{Decisão} & \textbf{Proposta} & \textbf{Status} \\ \midrule
+Quem roda os testes nas VMs & Cauã cuida da infraestrutura; os testes ficam com \underline{\hspace{3cm}} & \DEF \\
+Quem analisa e atualiza o artigo & \underline{\hspace{3cm}} & \DEF \\
+SGX nesta rodada? & \textbf{Não}: fica para a Fase 6, porque exige Gramine & \DEF \\
+Prompts & Subconjunto fixo do ShareGPT, com semente fixa e 50--512 tokens de entrada & \DEF\ (gerar) \\
+Modelo & Llama-2-7B GGUF Q4\_K\_M, com SHA-256 fixado no \texttt{vm.env} & \OK \\
+llama.cpp & Tag \texttt{b12669}, compilada igual em todas as VMs (AVX2, sem AVX-512) & \OK \\
+Threads e contexto & 8 threads; contexto de 8192 tokens dividido em 4 slots (2048 tokens por requisição) & \OK \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\section*{2. Papéis}
+\small
+\begin{tabularx}{\linewidth}{@{}P{3.2cm}P{2.6cm}L@{}}
+\toprule
+\textbf{Papel} & \textbf{Pessoa} & \textbf{Responsabilidade} \\ \midrule
+Infraestrutura & Cauã & Teste de fumaça; criar, ligar e desalocar as VMs; coletar os resultados; apagar tudo no final \\
+Medição & \DEF & Rodar o setup e as fases nas VMs, dentro do \texttt{tmux} \\
+Análise e artigo & \DEF & Conferir os dados, rodar o \texttt{analise.py}, atualizar o artigo \\
+Orçamento & \DEF & Receber o alerta de US\$ 50 e acompanhar o gasto \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\section*{3. Fases}
+\small
+\begin{tabularx}{\linewidth}{@{}P{2.6cm}P{3cm}LP{2.7cm}@{}}
+\toprule
+\textbf{Fase} & \textbf{VMs ligadas} & \textbf{O que fazer} & \textbf{Para seguir} \\ \midrule
+\rowcolor{black!4}0. Preparação & nenhuma & Decisões da seção 1; gerar \texttt{vm/prompts.jsonl}; pedir cota; criar alerta de orçamento & preflight sem pendências \\
+\rowcolor{azul!6}0,5. Teste de fumaça (cerca de 40 min) & tg-audit-tdx, tg-audit-snp & \texttt{infra/teste-fumaca.sh}: criação, TEE, atestação real, TPM, llama.cpp, Merkle, RTT, coleta e desalocação & resumo 100\% OK \\
+1. Piloto (cerca de 4 h) & tg-tdx, tg-snp & Setup e \texttt{rodar-fase.sh piloto}: 100 requisições em c=1 & tempo médio por requisição; N definido (5.3) \\
+2. Inferência & pares TEE + baseline & \texttt{rodar-fase.sh inferencia} nos pares TDX/Intel e SNP/AMD & CSVs sem erros finais \\
+3. Atestação & tg-tdx, tg-snp & \texttt{instalar-atestacao.sh} e depois \texttt{rodar-fase.sh atestacao} & N = 1000 por etapa \\
+4. Agentes & as 6 principais & \texttt{rodar-fase.sh aes}, \texttt{audit} e \texttt{rtt} & CSVs completos \\
+5. Análise & nenhuma & \texttt{analise/analise.py}, figuras, CIS e texto do artigo & números batem com os CSVs \\
+6. SGX (opcional) & tg-sgx, tg-base-sgx & seção 8 & decisão da seção 1 \\
+\rowcolor{black!4}7. Encerramento & -- & Checklist da seção 10 e \texttt{07-apagar-tudo.sh} & dados guardados em 2 lugares \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\textbf{Regra de ouro:} só ligar uma VM com o script da fase pronto, e sempre rodar \texttt{09-coletar.sh} e \texttt{04-desalocar.sh} ao terminar a sessão.
+
+\section*{4. Setup padronizado (\texttt{vm/setup-vm.sh})}
+\begin{enumerate}
+  \item Instala os pacotes do sistema.
+  \item \textbf{Confere o TEE pelo log do kernel} e para se não for o esperado: TDX nas VMs \texttt{*tdx}, SEV nas \texttt{*snp} e nenhum nas baselines.
+  \item Compila o llama.cpp \texttt{b12669} com flags idênticas em todas as VMs.
+  \item Baixa o modelo e \textbf{confere o SHA-256}. Se o hash não bater, apaga o arquivo e para.
+  \item Confere se existe o \texttt{prompts.jsonl}.
+  \item Registra o ambiente em \texttt{resultados/<vm>/ambiente.txt}: CPU, kernel, commit, hashes e TEE.
+\end{enumerate}
+Nas VMs do Audit Agent, o setup roda em modo leve: só pacotes, checagem do TEE e registro.
+
+\section*{5. Protocolo de inferência (Fases 1 e 2)}
+\subsection*{5.1 Pares de comparação}
+\small
+\begin{tabularx}{\linewidth}{@{}P{4.3cm}P{4.3cm}L@{}}
+\toprule
+\textbf{TEE} & \textbf{Baseline} & \textbf{Observação} \\ \midrule
+tg-tdx (DC8es\_v6, Emerald Rapids) & tg-base-intel (D8s\_v6) & mesma CPU \\
+tg-snp (DC8as\_v5, Milan) & tg-base-amd (D8as\_v5) & mesma CPU \\
+tg-sgx (DC8s\_v3, Ice Lake) & tg-base-sgx (D8s\_v5) & só na Fase 6 \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+Se a cota permitir, rode o TEE e a baseline de cada par \textbf{ao mesmo tempo}. Se a cota regional não permitir, rode em sequência e declare isso no artigo.
+
+\subsection*{5.2 O que o \texttt{carga.py} garante}
+\begin{itemize}
+  \item \textbf{Prompts:} conta os tokens de cada prompt no próprio servidor e descarta os que passam de 512 tokens. O subconjunto mantido é idêntico em todas as VMs e fica registrado em \texttt{prompts-usados.txt}.
+  \item \textbf{Aquecimento:} 20 requisições, descartadas.
+  \item \textbf{Concorrência:} níveis 1, 2 e 4. A concorrência fica \textbf{constante até a última requisição} de cada nível: no fim, o script manda requisições extras de preenchimento, que não são gravadas.
+  \item \textbf{Validação de cada requisição:} ela só conta como sucesso se gerar exatamente 128 tokens, sem erro do servidor, sem truncamento e com o evento final recebido. Qualquer outra coisa vira erro registrado.
+  \item \textbf{Gravação e retomada:} o CSV é gravado linha a linha. Rodar de novo refaz só o que faltou ou falhou. Com 20 erros seguidos, o nível é interrompido.
+  \item \textbf{Colunas:} \texttt{ttft\_ms}, \texttt{latencia\_ms}, \texttt{tokens\_por\_s} (velocidade de geração reportada pelo servidor), \texttt{tokens\_por\_s\_e2e} e \texttt{erro}.
+\end{itemize}
+
+\subsection*{5.3 Quantas requisições (decidido no piloto)}
+\begin{alerta}
+Com cerca de 15 s por requisição, \textbf{2.000 requisições só em c=1 já levam 8 h}. Em CPU, aumentar a concorrência não divide esse tempo na mesma proporção.
+\end{alerta}
+\textbf{Regra:} manter no máximo \textbf{10 h de medição por VM}. Com $t$ = tempo médio por requisição em c=1, medido no piloto, e $g_2$, $g_4$ = ganho de vazão em c=2 e c=4:
+\[ \text{horas} \approx \frac{N\,t}{3600}\left(1 + \tfrac{1}{g_2} + \tfrac{1}{g_4}\right) \le 10 \]
+Exemplo: com $t = 15$ s, $g_2 = 1{,}3$ e $g_4 = 1{,}5$, o resultado é $N \approx 1.000$. Ajuste \texttt{N\_REQ} no \texttt{vm.env} \textbf{antes} da Fase 2, igual em todas as VMs.
+
+Antes de uma medição que passe das 23h de Brasília, use \texttt{infra/10-autodesligar.sh} para adiar a desalocação automática.
+
+\section*{6. Protocolo de atestação (Fase 3)}
+No Azure, a evidência de hardware passa pelo paravisor e pelo vTPM. Primeiro, instale o cliente oficial (\texttt{Azure/cvm-attestation-tools}, tag \texttt{v1.0.35}) com \texttt{./instalar-atestacao.sh}. O instalador aponta o cliente para o MAA da região (\texttt{MAA\_HOST} no \texttt{vm.env}) e faz uma atestação de teste.
+\small
+\begin{tabularx}{\linewidth}{@{}P{3.2cm}L@{}}
+\toprule
+\textbf{Etapa (N = 1000)} & \textbf{O que mede} \\ \midrule
+\texttt{relatorio\_hw} & grava um nonce novo no NV 0x01400002 e lê o relatório de hardware regenerado em 0x01400001 \\
+\texttt{quote\_vtpm} & quote do vTPM assinado pela AK (0x81000003) \\
+\texttt{token\_maa} & atestação completa: evidência, envio ao MAA e recebimento do token JWT \\
+\texttt{verif\_sem\_cache} & baixa as chaves do MAA e verifica a assinatura e a validade do token \\
+\texttt{verif\_com\_cache} & verifica o token com as chaves já em memória \\
+\bottomrule
+\end{tabularx}
+\normalsize
+Cada chamada tem timeout de 120 s, e cada linha é gravada assim que termina. Atestação sem paravisor (quote TDX ou report SNP direto) não é possível no Azure, e o artigo deve dizer isso.
+
+\section*{7. Protocolo dos agentes (Fase 4)}
+\begin{itemize}
+  \item \textbf{Inference Agent} (\texttt{aes}): AES-256-GCM sobre o modelo, em blocos de 256 MB, 31 repetições. A repetição 0 é descartada. Os buffers são reaproveitados, para não medir alocação de memória.
+  \item \textbf{Audit Agent} (\texttt{audit}): append numa árvore de Merkle (RFC 6962) com raiz, assinatura Ed25519 e provas de inclusão, com N = 10.000.
+  \item \textbf{RTT} entre a CVM de inferência e a do Audit Agent pela rede privada, com N = 1000. Rode \texttt{rtt-servidor} na VM do Audit Agent e \texttt{rtt <IP privado>} na outra.
+\end{itemize}
+
+\section*{8. SGX (Fase 6, opcional)}
+O llama.cpp não roda num enclave SGX sem o Gramine. Seria preciso escrever o manifesto, assinar o enclave e conferir o EPC da DC8s\_v3. Isso leva de 1 a 3 dias de engenharia e ainda não está no pacote. Se o SGX ficar de fora, o artigo deve tratá-lo como trabalho futuro.
+
+\section*{9. Situação do pacote}
+\small
+\begin{tabularx}{\linewidth}{@{}P{5.2cm}LP{3cm}@{}}
+\toprule
+\textbf{Item} & \textbf{Função} & \textbf{Status} \\ \midrule
+\texttt{infra/00}--\texttt{10}, \texttt{teste-fumaca.sh} & infraestrutura completa & \OK; cenários de falha simulados \\
+\texttt{vm/setup-vm.sh}, \texttt{instalar-atestacao.sh} & setup e cliente de atestação & \OK; validados no teste de fumaça \\
+\texttt{vm/carga.py} & gerador de carga & \OK; testado contra servidor com falhas simuladas \\
+\texttt{vm/atestacao.py}, \texttt{bench\_*.py} & atestação e agentes & \OK; TPM e MAA validados no teste de fumaça \\
+\texttt{analise/*.py} & prompts e análise & \OK \\
+\texttt{vm/prompts.jsonl} & prompts fixos & \FAZER\ (Fase 0) \\
+SGX com Gramine & Fase 6 & não incluído \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\textbf{Sequência em cada VM} (dentro do \texttt{tmux}, sem \texttt{sudo}):
+\begin{cmd}\small
+\begin{Verbatim}
+cd ~/tg && ./setup-vm.sh
+./rodar-fase.sh piloto          # Fase 1
+./rodar-fase.sh inferencia      # Fase 2 (com N_REQ ajustado no vm.env)
+./instalar-atestacao.sh         # só nas CVMs TDX/SNP
+./rodar-fase.sh atestacao       # Fase 3
+./rodar-fase.sh aes             # Fase 4 (VMs com o modelo)
+./rodar-fase.sh audit           # Fase 4 (VMs do Audit Agent)
+\end{Verbatim}
+\end{cmd}
+
+\section*{10. Checklists}
+\textbf{Em toda sessão}
+\begin{itemize}[leftmargin=1em,label={}]
+  \item \cb Combinar com o Cauã quais VMs ligar e por quanto tempo
+  \item \cb Rodar a fase dentro do \texttt{tmux}
+  \item \cb \textbf{\texttt{infra/09-coletar.sh <vms>}}: tem que terminar sem erro
+  \item \cb \textbf{\texttt{infra/04-desalocar.sh <vms>}}: tem que terminar com ``Todas desalocadas''
+  \item \cb Anotar no diário: data, VMs, horas ligadas e problemas
+\end{itemize}
+\textbf{Antes de apagar tudo}
+\begin{itemize}[leftmargin=1em,label={}]
+  \item \cb CSVs guardados em 2 lugares (repositório e Drive)
+  \item \cb \texttt{ambiente.txt}, \texttt{vm-info.json} e \texttt{verificacao-tee.txt} de cada VM guardados
+  \item \cb O responsável pela análise confirmou por escrito que não falta nada
+  \item \cb Só então o Cauã roda \texttt{07-apagar-tudo.sh}
+\end{itemize}
+
+\section*{11. Riscos}
+\small
+\begin{tabularx}{\linewidth}{@{}P{5cm}L@{}}
+\toprule
+\textbf{Risco} & \textbf{O que fazer} \\ \midrule
+Cota regional pequena (por exemplo, 10 vCPUs) & Pedir aumento; enquanto isso, rodar uma VM grande por vez e declarar no artigo \\
+Região sem capacidade no dia & O script limpa o que sobrou da tentativa; tentar de novo mais tarde, ou outra região (o preflight confere) \\
+VM esquecida ligada & Desalocação automática às 23h, alerta de US\$ 50, aviso do \texttt{05-status.sh} \\
+Cliente de atestação falha & O teste de fumaça detecta antes; o \texttt{atestacao.py} tem timeout e segue para as outras etapas \\
+Inferência mais lenta que o previsto & Regra da seção 5.3 \\
+Perda de dados & \texttt{09-coletar.sh} confere hashes e só passa sem erro; checklist da seção 10 \\
+\bottomrule
+\end{tabularx}
+\normalsize
+\end{document}

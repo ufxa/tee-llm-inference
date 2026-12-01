@@ -1,0 +1,116 @@
+\documentclass[11pt,a4paper]{article}
+\input{estilo.tex}
+\begin{document}
+{\LARGE\bfseries TwinGuard: especificação das VMs na Azure}\\[3pt]
+{\color{cinza} Para quem vai criar as VMs \;·\; versão 3 \;·\; 24/11/2026}
+
+\begin{caixa}
+\textbf{Objetivo:} medir o overhead real de TEE (Intel TDX, AMD SEV-SNP e, opcionalmente, Intel SGX) na inferência de LLM em CPU (llama.cpp, Llama-2-7B GGUF Q4). Cada TEE é comparado com uma VM comum \textbf{de mesma CPU} (baseline).\\[3pt]
+\textbf{Resumo:} 6 VMs principais e 2 opcionais (SGX), na região \textbf{East US}, com Ubuntu 24.04 e cobrança sob demanda.\\[3pt]
+\textbf{Custo esperado:} cerca de \textbf{US\$ 34 (R\$ 196)} nas 6 principais, ou até US\$ 44 (R\$ 255) com 30\% de margem. O SGX opcional acrescenta cerca de US\$ 20.\\[3pt]
+\textbf{Na prática:} tudo é feito pelos scripts da pasta \texttt{infra/}, \textbf{começando pelo \texttt{teste-fumaca.sh}}.
+\end{caixa}
+
+\section*{1. Configuração geral}
+\small
+\begin{tabularx}{\linewidth}{@{}P{3.4cm}L@{}}
+\toprule
+\textbf{Item} & \textbf{Valor} \\ \midrule
+Região & \textbf{East US} (\texttt{eastus}), região dos EUA que tem a série DCesv6 (TDX) e todas as outras do plano. A Brazil South não tem as séries confidenciais. Para usar outra região, troque \texttt{LOCATION} no \texttt{config.sh} e rode o preflight \\
+Resource group & \texttt{rg-twinguard-tee} \\
+Rede & 1 VNet (\texttt{vnet-tg}, 10.20.0.0/16) e 1 sub-rede (\texttt{snet-tg}). O Audit Agent fala com as VMs de TEE pela rede privada \\
+NSG & \texttt{nsg-tg}: libera \textbf{só SSH (porta 22)}, e só a partir do IP da equipe \\
+Sistema operacional & Ubuntu Server 24.04 LTS, Geração 2, \textbf{mesma versão exata em todas as VMs}. A versão é fixada no primeiro \texttt{02-criar-vm.sh}, no arquivo \texttt{imagens-fixadas.txt} \\
+Disco do SO & Standard SSD, 64 GB. O controlador (NVMe ou SCSI) é escolhido pelo que a SKU e a imagem suportam e fica registrado em \texttt{resultados/<vm>/vm-info.json} \\
+Acesso & \textbf{Só chave SSH, sem senha}. Usuário \texttt{twinguard} \\
+Cobrança & \textbf{Sob demanda} (sem spot) \\
+Proteções & Desalocação automática diária às 23h de Brasília. Se a criação falhar, a VM, a placa de rede, o IP e o disco são apagados. Ao apagar a VM, a placa de rede e o disco vão junto \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\section*{2. As VMs}
+\small
+\begin{tabularx}{\linewidth}{@{}P{2.5cm}P{3.2cm}P{1.6cm}LP{3cm}@{}}
+\toprule
+\textbf{Nome} & \textbf{SKU} & \textbf{vCPU / RAM} & \textbf{Papel (CPU)} & \textbf{Segurança} \\ \midrule
+\rowcolor{azul!6}\texttt{tg-tdx} & Standard\_DC8es\_v6 & 8 / 32 GB & TEE Intel TDX (Emerald Rapids) & \textbf{Confidential VM} \\
+\texttt{tg-base-intel} & Standard\_D8s\_v6 & 8 / 32 GB & Baseline do TDX (Emerald Rapids) & Trusted Launch \\
+\rowcolor{azul!6}\texttt{tg-snp} & Standard\_DC8as\_v5 & 8 / 32 GB & TEE AMD SEV-SNP (Milan) & \textbf{Confidential VM} \\
+\texttt{tg-base-amd} & Standard\_D8as\_v5 & 8 / 32 GB & Baseline do SNP (Milan) & Trusted Launch \\
+\rowcolor{azul!6}\texttt{tg-audit-tdx} & Standard\_DC2es\_v6 & 2 / 8 GB & Audit Agent TDX & \textbf{Confidential VM} \\
+\rowcolor{azul!6}\texttt{tg-audit-snp} & Standard\_DC2as\_v5 & 2 / 8 GB & Audit Agent SNP & \textbf{Confidential VM} \\
+\midrule
+\texttt{tg-sgx} & Standard\_DC8s\_v3 & 8 / 64 GB & TEE Intel SGX (Ice Lake), \textit{opcional} & Standard (a DCsv3 não aceita Trusted Launch) \\
+\texttt{tg-base-sgx} & Standard\_D8s\_v5 & 8 / 32 GB & Baseline do SGX (Ice Lake), \textit{opcional} & Standard \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\textbf{Configuração das Confidential VMs} (linhas em azul):
+\begin{itemize}
+  \item Security type \textbf{Confidential virtual machines};
+  \item Secure Boot e vTPM \textbf{ligados};
+  \item criptografia do disco \textbf{VMGuestStateOnly};
+  \item imagem \textbf{Ubuntu 24.04 CVM}.
+\end{itemize}
+Cada TEE tem uma baseline com a mesma geração de CPU. As duas VMs de SGX só entram se a equipe decidir medir SGX (Fase 6 do roteiro).
+
+\section*{3. Antes de criar qualquer VM}
+\begin{enumerate}
+  \item Criar um \textbf{alerta de orçamento de US\$ 50} em Cost Management → Budgets.
+  \item \textbf{Pedir cota de vCPU} na região, em Portal → Quotas → Compute. A cota é contada por família \textbf{e também} no total da região (``Total Regional vCPUs''). Com total regional de 10, só cabe uma VM grande por vez. O \texttt{00-preflight.sh} consulta o nome real de cada família na Azure (por exemplo, \texttt{standardDCEV6Family}) e mostra o que falta.
+  \item Se for usar o \textbf{Azure for Students}, confirmar que ele libera as séries DC na região.
+\end{enumerate}
+\small
+\begin{tabularx}{0.75\linewidth}{@{}Lrr@{}}
+\toprule
+\textbf{Necessário} & \textbf{vCPUs} & \textbf{Quando} \\ \midrule
+Família DCesv6 (TDX: 8 + 2) & 10 & principal \\
+Família Dsv6 (baseline TDX) & 8 & principal \\
+Família DCasv5 (SNP: 8 + 2) & 10 & principal \\
+Família Dasv5 (baseline SNP) & 8 & principal \\
+Famílias DCsv3 e Dsv5 (SGX) & 8 + 8 & só Fase 6 \\
+\textbf{Total Regional vCPUs} (6 principais ligadas) & \textbf{36} & \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\section*{4. Ordem de uso dos scripts (pasta \texttt{infra/})}
+\small
+\begin{tabularx}{\linewidth}{@{}P{5.6cm}L@{}}
+\toprule
+\textbf{Comando} & \textbf{O que faz} \\ \midrule
+\texttt{./00-preflight.sh} & confere cota, SKUs e imagens; não cria nada \\
+\texttt{./01-rede.sh} & resource group, VNet e NSG (uma vez) \\
+\rowcolor{azul!6}\texttt{./teste-fumaca.sh} & \textbf{antes de tudo}: valida o fluxo inteiro nas 2 VMs pequenas, por menos de US\$ 0,30, e desaloca no fim \\
+\texttt{./02-criar-vm.sh piloto | principais} & cria as VMs (pula as que já existem) \\
+\texttt{./06-verificar-tee.sh <vms>} & confere o TEE sem SSH \\
+\texttt{./08-enviar-scripts.sh <vms>} & copia os scripts de medição para as VMs \\
+\texttt{./09-coletar.sh <vms>} & traz os resultados e confere os hashes (\textbf{ao fim de toda sessão}) \\
+\texttt{./04-desalocar.sh <vms>} & \textcolor{verm}{\textbf{desaloca}} e \textbf{confere} que parou de cobrar \\
+\texttt{./03-ligar.sh <vms>} / \texttt{./05-status.sh} & religa / mostra o estado e os IPs \\
+\texttt{./10-autodesligar.sh <HHMM|off> <vms>} & muda a desalocação automática antes de uma medição longa \\
+\texttt{./07-apagar-tudo.sh} & apaga tudo, só com o OK da equipe \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\section*{5. O que conferir depois de subir}
+\small
+\begin{tabularx}{\linewidth}{@{}P{3.4cm}L@{}}
+\toprule
+\textbf{VM} & \textbf{Esperado em \texttt{resultados/<vm>/verificacao-tee.txt}} \\ \midrule
+\texttt{tg-tdx}, \texttt{tg-audit-tdx} & ``Memory Encryption Features active: Intel TDX'' \\
+\texttt{tg-snp}, \texttt{tg-audit-snp} & ``Memory Encryption Features active: AMD SEV'' (no Azure não aparece ``SNP'' nessa linha) \\
+\texttt{tg-sgx} & \texttt{/dev/sgx\_enclave} existe \\
+baselines & nenhuma criptografia de memória \\
+todas & modelo da CPU (\texttt{lscpu}) igual ao do par \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+O \texttt{06-verificar-tee.sh} e o \texttt{setup-vm.sh} \textbf{param com erro} se uma Confidential VM não mostrar a criptografia de memória, ou se uma baseline mostrar.
+
+{\footnotesize\color{cinza}Verificado na documentação: as flags do \texttt{az vm create}, a imagem \texttt{Canonical:ubuntu-24\_04-lts:cvm}, e que a DCsv3 não aceita Trusted Launch. Só o teste de fumaça confirma: a capacidade da região no dia, as cotas e se a imagem CVM aceita NVMe. Preços: API Azure Retail Prices, 23/11/2026.}
+\end{document}

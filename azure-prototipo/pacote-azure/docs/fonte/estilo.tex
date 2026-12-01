@@ -1,0 +1,20 @@
+\usepackage[a4paper,margin=1.8cm]{geometry}
+\usepackage{fontspec}
+\usepackage[brazilian]{babel}
+\usepackage{xurl,booktabs,tabularx,array,xcolor,hyperref,enumitem,colortbl,fancyvrb,amssymb}
+\usepackage[most]{tcolorbox}
+\hypersetup{colorlinks=true,urlcolor=blue!60!black,linkcolor=black}
+\setlist{nosep,leftmargin=1.3em}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\renewcommand{\arraystretch}{1.25}
+\setlength{\parskip}{5pt}\setlength{\parindent}{0pt}
+\definecolor{azul}{HTML}{2a78d6}\definecolor{cinza}{HTML}{52514e}\definecolor{verm}{HTML}{c03030}
+\definecolor{ambar}{HTML}{b07800}\definecolor{verde}{HTML}{008300}
+\newcommand{\DEF}{\textcolor{verm}{\textbf{A DEFINIR}}}
+\newcommand{\FAZER}{\textcolor{ambar}{\textbf{a fazer}}}
+\newcommand{\OK}{\textcolor{verde}{\textbf{pronto}}}
+\newcommand{\cb}{$\square$\ }
+\newtcolorbox{caixa}{colback=azul!6,colframe=azul,boxrule=0.8pt,arc=2pt}
+\newtcolorbox{alerta}{colback=verm!5,colframe=verm!70,boxrule=0.6pt,arc=2pt}
+\newtcolorbox{cmd}{colback=black!4,colframe=black!25,boxrule=0.5pt,arc=2pt,left=4pt,right=4pt,top=2pt,bottom=2pt}

@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.jwt
+*.zip
+resultados/
+known_hosts*
+imagens-fixadas.txt
+*.pdf
+!plano/*.pdf

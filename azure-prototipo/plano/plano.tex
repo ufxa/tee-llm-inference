@@ -1,0 +1,182 @@
+\documentclass[11pt,a4paper]{article}
+\input{estilo.tex}
+\begin{document}
+{\LARGE\bfseries TwinGuard: plano do protótipo de ponta a ponta}\\[3pt]
+{\color{cinza} Versão 1 \;·\; 27/11/2026 \;·\; para os autores e para o Cauã}
+
+\begin{caixa}
+\textbf{Problema:} hoje o artigo mede o llama.cpp dentro de uma CVM e microbenchmarks soltos dos agentes, mas \textbf{o TwinGuard em si não existe} (\texttt{src/agents/} está vazio). Um revisor vai perguntar onde está o framework.\\[3pt]
+\textbf{Objetivo:} implementar o TwinGuard como sistema funcionando, \textbf{sobre as VMs que já existem}, e medir:
+\begin{enumerate}
+  \item a segurança que ele promete (testes que passam ou falham);
+  \item quanto cada componente custa por requisição.
+\end{enumerate}
+\textbf{Custo de Azure:} cerca de \textbf{US\$ 12 (R\$ 70)}. \textbf{Prazo:} 1 semana de desenvolvimento e testes locais, mais 2 dias de VM.\\[3pt]
+\textbf{Consequência imediata:} \textbf{não apaguem as VMs}. Basta deixá-las desalocadas.
+\end{caixa}
+
+\section*{1. Achado que viabiliza o plano (já verificado)}
+Conferi os tokens reais de atestação que o Cauã obteve em 26/11 (TDX e SNP, já expirados). O campo \texttt{x-ms-runtime.user-data} é \textbf{exatamente o SHA-512 das ``user-claims'' que nós configuramos} no cliente de atestação. Portanto, dá para colocar no token, com assinatura do Microsoft Azure Attestation (MAA):
+\begin{itemize}
+  \item um \textbf{nonce novo} a cada atestação, o que impede reaproveitar tokens antigos;
+  \item o \textbf{hash de uma chave pública efêmera} gerada dentro da CVM, para que só aquela VM, naquela sessão, consiga receber a chave do modelo;
+  \item o \textbf{hash do certificado TLS} do servidor, o que dá TLS atestado: o cliente confere que está falando com a CVM atestada.
+\end{itemize}
+Os tokens também trazem o que a política de liberação precisa conferir:
+\begin{itemize}
+  \item \texttt{x-ms-attestation-type} (\texttt{tdxvm} ou \texttt{sevsnpvm});
+  \item \texttt{x-ms-compliance-status} = \texttt{azure-compliant-cvm};
+  \item depuração desligada;
+  \item as medidas de lançamento (\texttt{tdx\_mrtd} e \texttt{x-ms-sevsnpvm-launchmeasurement}).
+\end{itemize}
+\textbf{Por isso, o plano não depende do Secure Key Release da Azure.} A biblioteca oficial dele tratava todo relatório como SNP, e o TDX poderia falhar.
+
+\section*{2. Arquitetura do protótipo}
+\small
+\begin{tabularx}{\linewidth}{@{}P{3.2cm}P{2.8cm}L@{}}
+\toprule
+\textbf{Componente} & \textbf{Onde roda} & \textbf{O que faz} \\ \midrule
+\textbf{Gateway + Attestation Agent} & CVM de inferência (\texttt{tdx} / \texttt{snp-v6}) & HTTPS com chave gerada em memória e amarrada ao token. Cache de atestação com o escore de frescor AF do artigo: re-atesta quando $\mathrm{AF} < \theta_{\text{att}} = 0{,}90$. Calcula o CIS por requisição. Repassa a requisição ao llama-server local \\
+\textbf{Inference Agent} & CVM de inferência & Na subida, pede a chave mestra ao KBS. Deriva as chaves por bloco ($k_c = \mathrm{HKDF}(k_m \| \mathrm{idx} \| \mathrm{nonce})$, como no artigo). Decifra o modelo bloco a bloco \textbf{só na RAM} (que na CVM é cifrada pelo hardware); o disco só guarda o \texttt{.enc}. Aplica o ruído gaussiano nos logits \\
+\textbf{Ruído DP nos logits} & dentro do llama.cpp & Patch pequeno (cerca de 100 linhas em C++) na tag \texttt{b12669}: novo amostrador com $\sigma = \Delta_f\sqrt{2\ln(1{,}25/\delta)}/\epsilon$, parâmetros por requisição \\
+\textbf{Audit Agent} & CVM separada (\texttt{audit-tdx} / \texttt{audit-snp}) & Recebe o evento de cada requisição; folha $\ell_i = \mathrm{SHA256}(q_i \| t_i \| \mathrm{CIS} \| \mathrm{ctrl\_map})$; árvore de Merkle; raiz assinada (Ed25519) a cada $N$ eventos; log em disco só por acréscimo; ferramenta de verificação para o auditor \\
+\textbf{Key Broker Service (KBS)} & CVM do Audit Agent (porta interna) & Representa o dono do modelo. Confere o token e só então entrega a chave mestra, cifrada para a chave efêmera da CVM (X25519 + HKDF + AES-GCM) \\
+\textbf{Cliente} & dentro da CVM (para medir) e fora (para os testes de segurança) & Extensão do \texttt{carga.py}: confere a atestação e a amarração do TLS uma vez por sessão e mede a latência de ponta a ponta \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\subsection*{2.1 Protocolo de liberação da chave do modelo}
+\begin{enumerate}
+  \item O Inference Agent gera um par X25519 efêmero (só em memória) e pede um nonce ao KBS.
+  \item Escreve \texttt{\{"nonce": n, "pk": hash(pub), "tls": hash(cert)\}} nas user-claims e roda o cliente oficial de atestação. O resultado é o token do MAA (cerca de 1,2 a 1,7 s, valor já medido).
+  \item Envia ao KBS o token e o JSON das claims.
+  \item O KBS confere:
+    \begin{itemize}
+      \item a assinatura pelas chaves do MAA (\texttt{jku} restrito à região) e a validade;
+      \item o tipo de atestação, a conformidade e a depuração desligada;
+      \item as medidas contra uma lista permitida;
+      \item que \texttt{user-data} = SHA-512 do JSON recebido;
+      \item que o nonce ainda não foi usado.
+    \end{itemize}
+  \item Se tudo passar, devolve $k_m$ cifrada para \texttt{pub}. Se algo falhar, devolve uma negação, com o motivo registrado no Audit Agent.
+\end{enumerate}
+
+\subsection*{2.2 Onde o protótipo diverge do texto atual do artigo (o texto deve mudar)}
+\small
+\begin{tabularx}{\linewidth}{@{}P{3.6cm}LL@{}}
+\toprule
+\textbf{Ponto} & \textbf{Artigo hoje} & \textbf{O que é viável no Azure (e o protótipo faz)} \\ \midrule
+Evidência de atestação & DCAP (TDX) e VCEK/KDS (SNP) direto & Paravisor + vTPM + MAA. Não há quote direto no Azure \\
+Decifrar ``só a camada ativa'' & por camada, durante o forward & O llama.cpp precisa do modelo inteiro em memória. Na CVM toda a RAM é cifrada, então decifra-se na carga, direto para a RAM (o ``por camada'' só faz sentido no SGX) \\
+Audit Agent em outra VMPL (SNP) & VMPL separada & O paravisor da Azure ocupa a VMPL0. Usa-se uma CVM separada \\
+Identidade do código & ``código autêntico do TwinGuard'' & A atestação de plataforma mede firmware e paravisor, não o código do convidado. Ver risco R1 \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\section*{3. O que medir}
+\subsection*{E0. Testes de segurança (passa ou falha): viram uma tabela no artigo}
+\small
+\begin{tabularx}{\linewidth}{@{}P{0.7cm}LP{3.3cm}@{}}
+\toprule
+\textbf{\#} & \textbf{Teste} & \textbf{Esperado} \\ \midrule
+S1 & KBS recebe pedido de CVM TDX e SNP válidas & chave liberada \\
+S2 & KBS recebe pedido de VM comum (Trusted Launch, token \texttt{azurevm}), token expirado, nonce reutilizado, claims adulteradas, medida fora da lista & \textbf{negado} nos 5 casos \\
+S3 & Disco da CVM depois da subida & só o \texttt{.enc}; nenhum byte do modelo em claro \\
+S4 & Um byte alterado num bloco cifrado & falha da tag GCM; o serviço não sobe \\
+S5 & Uma entrada do log de auditoria alterada & prova de inclusão e de consistência falham \\
+S6 & Cliente diante de servidor sem token válido, ou com TLS diferente do atestado & cliente recusa \\
+S7 & DP com $\epsilon=\infty$ contra o llama.cpp puro (temperatura 0) & saída idêntica; com $\epsilon$ finito, ruído com o $\sigma$ esperado (teste estatístico) \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\subsection*{E1. Subida a frio (10 repetições por TEE)}
+Tempo de cada etapa até o serviço ficar pronto: atestação, KBS, decifragem dos 3,8 GB e carga do modelo. Comparado com a subida do llama.cpp puro.
+
+\subsection*{E2. Custo por requisição: ablação incremental na mesma CVM}
+Os mesmos prompts, pareados, com 100 requisições em c=1 e 100 em c=4:
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+C0 & llama.cpp puro (referência já medida) \\
+C1 & + gateway HTTPS com TLS atestado \\
+C2 & + Attestation Agent com cache de frescor ($\theta_{\text{att}}=0{,}90$) \\
+C3 & + Audit Agent síncrono (evento, folha, raiz) \\
+C4 & + ruído DP nos logits = \textbf{TwinGuard completo} \\
+\bottomrule
+\end{tabular}\end{center}
+Resultado: uma tabela com o custo de cada camada, em ms e em \%, para TDX e SNP. Isso substitui o ``custo projetado'' do artigo.
+
+\subsection*{E3. Frescor da atestação}
+$\theta_{\text{att}} \in \{0{,}5;\ 0{,}9;\ 0{,}99\}$ e ``re-atestar sempre''. Mede-se a vazão, o AF médio e a fatia de tempo gasta com atestação. Isso valida, com dados reais, a afirmação de que a atestação custa menos de 1\%.
+
+\subsection*{E4. Audit Agent}
+\begin{itemize}
+  \item latência do registro síncrono e do assíncrono;
+  \item intervalo de assinatura da raiz;
+  \item tamanho e tempo de verificação das provas para logs de $10^3$ a $10^6$ entradas.
+\end{itemize}
+
+\subsection*{Fora da Azure: avaliação da DP (grátis, na A100 do CENAPAD)}
+Qualidade da resposta em função de $\epsilon$, e ataque de inferência de pertencimento com e sem ruído. Fica num plano separado.
+
+\section*{4. Cronograma}
+\small
+\begin{tabularx}{\linewidth}{@{}P{3.3cm}LP{2.1cm}@{}}
+\toprule
+\textbf{Etapa} & \textbf{Entregável} & \textbf{Custo} \\ \midrule
+P0. Desenvolvimento local (cerca de 5 dias) & Código dos 5 componentes, patch do llama.cpp, testes S1--S7 rodando localmente com MAA e cliente de atestação simulados (mesmo método de teste usado no pacote atual) & 0 \\
+P1. Fumaça na Azure (cerca de 1,5 h) & S1, S2 e S6 com tokens reais, nas duas VMs pequenas do Audit Agent; protocolo validado no TDX e no SNP & cerca de US\$ 0,35 \\
+P2. Campanha TDX (cerca de 7 h) & E0--E4 na \texttt{tdx} + \texttt{audit-tdx} & cerca de US\$ 4,50 \\
+P3. Campanha SNP (cerca de 7 h) & E0--E4 na \texttt{snp-v6} + \texttt{audit-snp} & cerca de US\$ 3,90 \\
+P4. Negativo com VM comum (cerca de 1 h) & S2 com a \texttt{base-amd} & cerca de US\$ 0,40 \\
+P5. Análise e texto & Nova seção ``Prototype and end-to-end evaluation''; correções da seção 2.2 & 0 \\
+\midrule
+\textbf{Total} & & \textbf{cerca de US\$ 9}; \textbf{US\$ 12} com 30\% de margem \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+As campanhas TDX e SNP rodam em sequência, porque a cota regional é de 10 vCPUs: uma VM grande mais a pequena do Audit Agent. O preço da DC8as\_v6 em West US é uma estimativa (US\$ 0,46/h), ainda a conferir. Não há custo de Key Vault, porque o KBS é próprio.
+
+\section*{5. Riscos e o que fazer}
+\small
+\begin{tabularx}{\linewidth}{@{}P{0.6cm}P{5.2cm}L@{}}
+\toprule
+\textbf{\#} & \textbf{Risco} & \textbf{Como tratar} \\ \midrule
+R1 & A atestação de plataforma \textbf{não mede o código do TwinGuard} dentro da VM, só firmware e paravisor & Na P1, testar a ``guest attestation'' (\texttt{--t guest}, que inclui medidas de boot pelo vTPM) e estender o PCR 23 com o hash dos binários e do modelo. Se o token não expuser isso, o artigo declara que a identidade do código depende de secure boot e da imagem \\
+R2 & As medidas de lançamento podem mudar quando a Azure atualiza o paravisor (o kernel já mudou num redeploy) & Lista permitida com mais de um valor; negação registrada com o motivo; reportar no artigo \\
+R3 & Patch do llama.cpp altera desempenho & C0 e C4 com $\epsilon=\infty$ precisam dar a mesma latência (dentro do ruído) e a mesma saída (S7) \\
+R4 & KBS na mesma CVM do Audit Agent concentra confiança & Declarar no artigo; separar numa terceira VM é possível (cerca de US\$ 1 a mais) \\
+R5 & Cada re-atestação custa de 1,2 a 1,7 s & Já medido; o E3 quantifica o impacto real com o cache \\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\section*{6. O que isso muda no artigo}
+\begin{itemize}
+  \item O TwinGuard passa de ``framework modelado'' a \textbf{sistema implementado e avaliado}, que era a crítica de profundidade técnica do desk reject.
+  \item Novas tabelas e figuras:
+    \begin{itemize}
+      \item testes de segurança S1--S7;
+      \item ablação por componente (E2);
+      \item subida a frio (E1);
+      \item frescor da atestação (E3);
+      \item custo do Audit Agent (E4).
+    \end{itemize}
+  \item O AF e a atestação do CIS passam a vir de medidas reais. O ``0,66\%'' é substituído pelo valor do E3.
+  \item As seções de arquitetura são corrigidas onde o texto descreve algo que o Azure não permite (seção 2.2).
+  \item O código vai para o repositório público, como prova de reprodutibilidade.
+\end{itemize}
+
+\section*{7. Decisões necessárias antes de começar}
+\begin{enumerate}
+  \item Manter as VMs desalocadas (sem apagar) até o fim da P4.
+  \item Valores de $\epsilon$ para o E2 e o E3 (sugestão: $\epsilon \in \{\infty, 8, 2\}$, com $\delta = 10^{-5}$) e $\Delta_f$ (proposta: limitar a norma dos logits e usar esse limite).
+  \item Quem roda as campanhas (o Cauã, como antes) e a ordem: TDX primeiro.
+\end{enumerate}
+
+{\footnotesize\color{cinza}Verificado: a relação \texttt{user-data} = SHA-512(user-claims), conferida nos tokens reais de 26/11 (TDX e SNP); os campos de política presentes nos tokens; os custos de atestação, AES e Merkle já medidos. A confirmar na P1: o comportamento da guest attestation (R1), o preço da DC8as\_v6 em West US e a operação do KBS com tokens reais.}
+\end{document}
